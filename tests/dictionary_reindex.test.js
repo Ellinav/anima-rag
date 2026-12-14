@@ -1,7 +1,13 @@
 const test = require("node:test");
+const { after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
+
+// Keep BM25 test indexes out of the plugin's real data directory.
+const bm25Root = fs.mkdtempSync(path.join(os.tmpdir(), "anima-bm25-dict-"));
+process.env.ANIMA_BM25_ROOT = bm25Root;
 
 const {
     findAffectedDocuments,
@@ -12,6 +18,8 @@ let bm25Engine = null;
 try {
     bm25Engine = require("../bm25_engine");
 } catch {}
+
+after(() => fs.rmSync(bm25Root, { recursive: true, force: true }));
 
 test("dictionary diff returns terms only from added, removed, or changed rules", () => {
     const oldDictionary = [
@@ -133,10 +141,7 @@ test(
         );
 
         const indexPath = path.join(
-            __dirname,
-            "..",
-            "data",
-            "bm25_indexes",
+            process.env.ANIMA_BM25_ROOT,
             `${dbOne}.json`,
         );
         const storedFields = Object.values(
