@@ -10,7 +10,10 @@ const {
 } = require("./ignore_filter");
 const { findAffectedDocuments } = require("./dictionary_reindex");
 
-const BM25_ROOT = path.join(__dirname, "data", "bm25_indexes");
+const BM25_ROOT = process.env.ANIMA_BM25_ROOT
+    ? path.resolve(process.env.ANIMA_BM25_ROOT)
+    : path.join(__dirname, "data", "bm25_indexes");
+let stopWords;
 
 class BM25Engine {
     constructor() {
@@ -58,7 +61,7 @@ class BM25Engine {
 
         const rawTokens = cut_for_search(text, true);
 
-        const stopWords = new Set([
+        stopWords ??= new Set([
             // === 1. 代词与指代 (极高频，毫无区分度) ===
             "我",
             "你",
@@ -67,7 +70,6 @@ class BM25Engine {
             "它",
             "我们",
             "你们",
-            "他们",
             "他们",
             "它们",
             "自己",
@@ -757,13 +759,11 @@ class BM25Engine {
                 )
             ) {
                 const beforeCount = results.length;
+                const ignoreIdSet = new Set(normalizedIgnoreIds);
                 results = results.filter((res) => {
                     const logicalId =
                         res.index !== undefined ? res.index : res.id;
-                    return !isIgnoredSliceId(
-                        logicalId,
-                        normalizedIgnoreIds,
-                    );
+                    return !isIgnoredSliceId(logicalId, ignoreIdSet);
                 });
                 // 打印跳过日志 (只有确实过滤掉了切片才打印，避免刷屏)
                 if (beforeCount > results.length) {
@@ -924,13 +924,11 @@ class BM25Engine {
                 )
             ) {
                 const beforeCount = results.length;
+                const ignoreIdSet = new Set(normalizedIgnoreIds);
                 results = results.filter((res) => {
                     const logicalId =
                         res.index !== undefined ? res.index : res.id;
-                    return !isIgnoredSliceId(
-                        logicalId,
-                        normalizedIgnoreIds,
-                    );
+                    return !isIgnoredSliceId(logicalId, ignoreIdSet);
                 });
                 // 打印跳过日志 (只有确实过滤掉了切片才打印，避免刷屏)
                 if (beforeCount > results.length) {
