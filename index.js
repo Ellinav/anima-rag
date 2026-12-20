@@ -3783,6 +3783,11 @@ async function init(router) {
             return res.status(400).json({ error: "Missing targetUrl" });
 
         let activeDispatcher = null;
+        const closeDispatcher = async () => {
+            const dispatcher = activeDispatcher;
+            activeDispatcher = null;
+            try { await dispatcher?.close?.(); } catch (_) { console.warn('[Anima Proxy] 连接清理失败'); }
+        };
 
         try {
             console.log(
@@ -3830,6 +3835,8 @@ async function init(router) {
             // 同时针对瞬时网络错误自动重试。
             // =========================================================
             const createDispatcher = () => {
+                // Bun fetch manages its own connections and uses the proxy option.
+                if (process.versions.bun) return null;
                 const { ProxyAgent, Agent } = getUndici();
                 const baseOpts = { allowH2: false };
                 return useProxy
@@ -3845,21 +3852,23 @@ async function init(router) {
                 "EPIPE",
                 "ETIMEDOUT",
             ];
-            const MAX_RETRIES = 2;
+            // A lost POST response can still represent a completed model call.
+            const canRetry = /^(GET|HEAD)$/i.test(fetchOptions.method);
+            const MAX_RETRIES = canRetry ? 2 : 0;
 
             let response = null;
 
             for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-                const dispatcher = createDispatcher();
+                activeDispatcher = createDispatcher();
                 try {
                     response = await fetch(targetUrl, {
                         ...fetchOptions,
-                        dispatcher,
+                        ...(!canRetry && { redirect: 'error' }),
+                        ...(activeDispatcher ? { dispatcher: activeDispatcher } : useProxy ? { proxy: stProxyConfig.url } : {}),
                     });
-                    activeDispatcher = dispatcher;
                     break;
                 } catch (err) {
-                    try { await dispatcher.close(); } catch (_) {}
+                    await closeDispatcher();
                     const code = err?.cause?.code || err?.code;
                     if (RETRYABLE_CODES.includes(code) && attempt < MAX_RETRIES) {
                         const delay = 500 * (attempt + 1);
@@ -3873,12 +3882,6 @@ async function init(router) {
                 }
             }
 
-            const closeDispatcher = () => {
-                if (activeDispatcher) {
-                    activeDispatcher.close().catch(() => {});
-                    activeDispatcher = null;
-                }
-            };
 
             if (!response.ok) {
                 const errText = await readResponseText(response);
@@ -3921,10 +3924,7 @@ async function init(router) {
             }
         } catch (error) {
             console.error(`[Anima Proxy] 崩溃:`, error);
-            if (activeDispatcher) {
-                activeDispatcher.close().catch(() => {});
-                activeDispatcher = null;
-            }
+            await closeDispatcher();
             if (!res.headersSent) {
                 res.status(502).json({ error: error.message });
             } else {
