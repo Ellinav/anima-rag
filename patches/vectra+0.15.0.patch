@@ -1,8 +1,7 @@
 diff --git a/node_modules/vectra/lib/ItemSelector.js b/node_modules/vectra/lib/ItemSelector.js
-index 6714c4b..43890bf 100644
 --- a/node_modules/vectra/lib/ItemSelector.js
 +++ b/node_modules/vectra/lib/ItemSelector.js
-@@ -136,7 +136,14 @@ class ItemSelector {
+@@ -147,7 +147,14 @@
                      }
                      break;
                  case '$in':
@@ -18,7 +17,7 @@ index 6714c4b..43890bf 100644
                          return false;
                      }
                      else if (typeof value == 'string' && !filter[key].includes(value)) {
-@@ -147,12 +154,17 @@ class ItemSelector {
+@@ -158,13 +165,18 @@
                      }
                      break;
                  case '$nin':
@@ -41,3 +40,4 @@ index 6714c4b..43890bf 100644
 +                    else if (filter[key].some(excluded => String(excluded) === String(value))) {
                          return false;
                      }
+                     break;
