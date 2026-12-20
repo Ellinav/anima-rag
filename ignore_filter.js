@@ -30,6 +30,9 @@ function shouldApplyIgnoreToCollection(collectionId, ignoreCollectionId) {
 function isIgnoredSliceId(sliceId, ignoreIds) {
     if (sliceId === undefined || sliceId === null) return false;
     const normalizedId = String(sliceId);
+    // Callers on hot paths may pass a pre-built Set to avoid re-normalizing
+    // the same ID list for every candidate result.
+    if (ignoreIds instanceof Set) return ignoreIds.has(normalizedId);
     return normalizeIgnoreIds(ignoreIds).includes(normalizedId);
 }
 

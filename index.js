@@ -1,8 +1,7 @@
-const { ProxyAgent } = require("undici");
 const path = require("path");
 const fs = require("fs");
 const yaml = require("js-yaml");
-const { LocalIndex } = require("vectra");
+const { getLocalIndex } = require("./lazy_vectra");
 const AdmZip = require("adm-zip");
 const bm25Engine = require("./bm25_engine");
 const {
@@ -12,6 +11,10 @@ const {
 const {
     getDictionaryAffectedTerms,
 } = require("./dictionary_reindex");
+const {
+    readResponseText,
+    readResponseJson,
+} = require("./response_decoder");
 
 let stProxyConfig = {
     enabled: false,
@@ -38,6 +41,15 @@ if (typeof global.fetch === "undefined") {
     console.error(
         "[Anima RAG] ❌ 致命错误: 当前 Node.js 版本过低，不支持 fetch。请升级至 Node 18+ (推荐 v20)",
     );
+}
+
+// undici is only needed by the proxy-forward route, so keep it out of startup.
+let undiciModule = null;
+function getUndici() {
+    if (!undiciModule) {
+        undiciModule = require("undici");
+    }
+    return undiciModule;
 }
 
 const VECTOR_ROOT = path.join(__dirname, "vectors");
@@ -529,7 +541,7 @@ async function getIndex(collectionId, allowCreate = true) {
         if (!fs.existsSync(collectionPath))
             fs.mkdirSync(collectionPath, { recursive: true });
 
-        const indexInstance = new LocalIndex(collectionPath);
+        const indexInstance = new (getLocalIndex())(collectionPath);
 
         // 注意：isIndexCreated 会检查 index.json
         // 如果不允许创建，但在上面的 existsSync通过了（说明有文件夹但可能没json），
@@ -3770,13 +3782,22 @@ async function init(router) {
         if (!targetUrl)
             return res.status(400).json({ error: "Missing targetUrl" });
 
+        let activeDispatcher = null;
+        const closeDispatcher = async () => {
+            const dispatcher = activeDispatcher;
+            activeDispatcher = null;
+            try { await dispatcher?.close?.(); } catch (_) { console.warn('[Anima Proxy] 连接清理失败'); }
+        };
+
         try {
             console.log(
                 `[Anima Proxy] 🌐 转发 -> ${method || "GET"} ${targetUrl}`,
             );
             const fetchOptions = {
                 method: method || "GET",
-                headers: headers || {},
+                // Prefer an uncompressed response. Some upstream gateways ignore
+                // this, so non-stream responses are also decoded defensively.
+                headers: { ...(headers || {}), "Accept-Encoding": "identity" },
             };
             if (body)
                 fetchOptions.body =
@@ -3799,20 +3820,72 @@ async function init(router) {
             }
 
             if (useProxy) {
-                // 挂载 ST 配置的动态代理
-                fetchOptions.dispatcher = new ProxyAgent(stProxyConfig.url);
                 console.log(
                     `[Anima Proxy] 🛡️ 正在使用代理转发: ${stProxyConfig.url}`,
                 );
             } else {
-                // ⚡ 不配置 dispatcher，原生走直连
                 console.log(`[Anima Proxy] ⚡ 正在使用直连转发 (无代理)`);
             }
 
-            const response = await fetch(targetUrl, fetchOptions);
+            // =========================================================
+            // 🛠️ 修复 ERR_HTTP2_INVALID_SESSION 崩溃：
+            // 全局 dispatcher 会复用已被远端(GOAWAY)关闭的 HTTP/2 会话，
+            // 导致 keep-alive 的下一次请求直接崩溃。
+            // 这里为每个请求创建独立 dispatcher 并强制降级 HTTP/1.1，
+            // 同时针对瞬时网络错误自动重试。
+            // =========================================================
+            const createDispatcher = () => {
+                // Bun fetch manages its own connections and uses the proxy option.
+                if (process.versions.bun) return null;
+                const { ProxyAgent, Agent } = getUndici();
+                const baseOpts = { allowH2: false };
+                return useProxy
+                    ? new ProxyAgent({ uri: stProxyConfig.url, ...baseOpts })
+                    : new Agent(baseOpts);
+            };
+
+            const RETRYABLE_CODES = [
+                "ERR_HTTP2_INVALID_SESSION",
+                "UND_ERR_SOCKET",
+                "UND_ERR_CONNECT_TIMEOUT",
+                "ECONNRESET",
+                "EPIPE",
+                "ETIMEDOUT",
+            ];
+            // A lost POST response can still represent a completed model call.
+            const canRetry = /^(GET|HEAD)$/i.test(fetchOptions.method);
+            const MAX_RETRIES = canRetry ? 2 : 0;
+
+            let response = null;
+
+            for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+                activeDispatcher = createDispatcher();
+                try {
+                    response = await fetch(targetUrl, {
+                        ...fetchOptions,
+                        ...(!canRetry && { redirect: 'error' }),
+                        ...(activeDispatcher ? { dispatcher: activeDispatcher } : useProxy ? { proxy: stProxyConfig.url } : {}),
+                    });
+                    break;
+                } catch (err) {
+                    await closeDispatcher();
+                    const code = err?.cause?.code || err?.code;
+                    if (RETRYABLE_CODES.includes(code) && attempt < MAX_RETRIES) {
+                        const delay = 500 * (attempt + 1);
+                        console.warn(
+                            `[Anima Proxy] ⚠️ 网络层错误 (${code})，${attempt + 1}/${MAX_RETRIES} 次重试 (${delay}ms 后)...`,
+                        );
+                        await new Promise((r) => setTimeout(r, delay));
+                        continue;
+                    }
+                    throw err;
+                }
+            }
+
 
             if (!response.ok) {
-                const errText = await response.text();
+                const errText = await readResponseText(response);
+                closeDispatcher();
                 return res.status(response.status).send(errText);
             }
 
@@ -3820,24 +3893,43 @@ async function init(router) {
                 res.setHeader("Content-Type", "text/event-stream");
                 res.setHeader("Cache-Control", "no-cache");
                 res.setHeader("Connection", "keep-alive");
+                res.on("close", closeDispatcher);
                 if (response.body.pipe) {
                     response.body.pipe(res);
+                    response.body.on('error', (pipeErr) => {
+                        console.error(`[Anima Proxy] 流管道错误:`, pipeErr);
+                        closeDispatcher();
+                        try { res.end(); } catch (_) {}
+                    });
                 } else {
                     const reader = response.body.getReader();
-                    while (true) {
-                        const { done, value } = await reader.read();
-                        if (done) break;
-                        res.write(Buffer.from(value));
+                    try {
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            res.write(Buffer.from(value));
+                        }
+                        res.end();
+                    } catch (streamErr) {
+                        console.error(`[Anima Proxy] 流读取中断:`, streamErr);
+                        try { res.end(); } catch (_) {}
+                    } finally {
+                        closeDispatcher();
                     }
-                    res.end();
                 }
             } else {
-                const data = await response.json();
+                const data = await readResponseJson(response);
+                closeDispatcher();
                 res.json(data);
             }
         } catch (error) {
             console.error(`[Anima Proxy] 崩溃:`, error);
-            res.status(500).json({ error: error.message });
+            await closeDispatcher();
+            if (!res.headersSent) {
+                res.status(502).json({ error: error.message });
+            } else {
+                try { res.end(); } catch (_) {}
+            }
         }
     });
 
