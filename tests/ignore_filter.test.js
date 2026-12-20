@@ -7,10 +7,7 @@ const {
     normalizeIgnoreIds,
 } = require("../ignore_filter");
 
-let ItemSelector = null;
-try {
-    ({ ItemSelector } = require("vectra/lib/ItemSelector"));
-} catch {}
+const { ItemSelector } = require('vectra');
 
 test("slice IDs are excluded by exact equality only", () => {
     const ignoreIds = ["13_1", "14_1", "56_3"];
@@ -57,7 +54,6 @@ test("ignore filter is applied only to the selected chat collection", () => {
 
 test(
     "installed Vectra applies $nin with exact slice ID equality",
-    { skip: !ItemSelector },
     () => {
         const filter = {
             index: { $nin: ["13_1", "14_1", "56_3"] },
