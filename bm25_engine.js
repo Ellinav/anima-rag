@@ -646,6 +646,8 @@ class BM25Engine {
 
         const multiDbResults = [];
 
+        // 本次查询的所有库共用，仅在遇到有效触发词时转换一次。
+        let lowerQuery;
         // --- 第一步：扫描触发词 & 执行检索 ---
         for (const config of dbConfigs) {
             const { dbId, dictionary } = config;
@@ -713,7 +715,8 @@ class BM25Engine {
                         const cleanTrigger = String(trigger)
                             .trim()
                             .toLowerCase();
-                        return queryText.toLowerCase().includes(cleanTrigger);
+                        lowerQuery ??= queryText.toLowerCase();
+                        return lowerQuery.includes(cleanTrigger);
                     });
 
                     if (hit) {
